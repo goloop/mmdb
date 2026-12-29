@@ -292,6 +292,58 @@ func (db *database) walk(node uint32, ip []byte, path *nodePath) (uint32, error)
 	return node, nil
 }
 
+// descend follows the bits of ip from node without remembering the way.
+// high is the highest node visited so far, node included. It reports
+// ordered false when a node number did not exceed every earlier one. Only
+// then can a node be its own ancestor, and the caller repeats the walk
+// with walk, which keeps the path and tells a shared node from a cycle.
+func (db *database) descend(node, high uint32, ip []byte) (leaf uint32, ordered bool) {
+	n := db.meta.NodeCount
+	tree := db.tree
+	bits := len(ip) * 8
+	ordered = true
+	switch db.nodeSize {
+	case 6:
+		for i := 0; i < bits && node < n; i++ {
+			off := int(node)*6 + int(ip[i>>3]>>(7-uint(i&7))&1)*3
+			b := tree[off : off+3 : off+3]
+			node = uint32(b[0])<<16 | uint32(b[1])<<8 | uint32(b[2])
+			if node > high {
+				high = node
+			} else {
+				ordered = false
+			}
+		}
+	case 7:
+		for i := 0; i < bits && node < n; i++ {
+			off := int(node) * 7
+			b := tree[off : off+7 : off+7]
+			if ip[i>>3]>>(7-uint(i&7))&1 == 0 {
+				node = uint32(b[3]&0xf0)<<20 | uint32(b[0])<<16 | uint32(b[1])<<8 | uint32(b[2])
+			} else {
+				node = uint32(b[3]&0x0f)<<24 | uint32(b[4])<<16 | uint32(b[5])<<8 | uint32(b[6])
+			}
+			if node > high {
+				high = node
+			} else {
+				ordered = false
+			}
+		}
+	default:
+		for i := 0; i < bits && node < n; i++ {
+			off := int(node)*8 + int(ip[i>>3]>>(7-uint(i&7))&1)*4
+			b := tree[off : off+4 : off+4]
+			node = uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+			if node > high {
+				high = node
+			} else {
+				ordered = false
+			}
+		}
+	}
+	return node, ordered
+}
+
 // find walks the search tree for addr and returns the offset of its record
 // in the data section, or found false when the database has none.
 func (db *database) find(addr netip.Addr) (offset int, found bool, err error) {
@@ -300,26 +352,38 @@ func (db *database) find(addr netip.Addr) (offset int, found bool, err error) {
 	}
 	addr = addr.WithZone("").Unmap()
 	var ip []byte
-	var path nodePath
-	node := uint32(0)
+	var a4 [4]byte
+	var a16 [16]byte
+	// ordered is false when the IPv4 subtree starts at a node numbered
+	// below one of its ancestors.
+	start, ordered := uint32(0), true
 	switch {
 	case addr.Is4():
-		a := addr.As4()
-		ip = a[:]
+		a4 = addr.As4()
+		ip = a4[:]
 		if db.meta.IPVersion == 6 {
-			node = db.ipv4
-			path = db.ipv4Path
+			start = db.ipv4
+			ordered = db.ipv4Path.count == 0 || start > db.ipv4Path.highest
 		}
 	case db.meta.IPVersion == 4:
 		return 0, false, nil // an IPv6 address in an IPv4 database
 	default:
-		a := addr.As16()
-		ip = a[:]
+		a16 = addr.As16()
+		ip = a16[:]
 	}
 	n := db.meta.NodeCount
-	node, err = db.walk(node, ip, &path)
-	if err != nil {
-		return 0, false, err
+	node := start
+	if ordered {
+		node, ordered = db.descend(start, start, ip)
+	}
+	if !ordered {
+		var path nodePath
+		if start != 0 || addr.Is4() && db.meta.IPVersion == 6 {
+			path = db.ipv4Path
+		}
+		if node, err = db.walk(start, ip, &path); err != nil {
+			return 0, false, err
+		}
 	}
 	switch {
 	case node == n:

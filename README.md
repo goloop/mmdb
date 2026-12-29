@@ -86,6 +86,6 @@ It does not write databases.
 
 MIT - see [LICENSE](LICENSE).
 
-## Release v1.0.0
+## Release v1.0.1
 
-First release.
+Faster lookups: the search tree is walked without recording the path.

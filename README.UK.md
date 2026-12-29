@@ -88,6 +88,6 @@ record, found, err := db.Lookup(addr) // map[string]any
 
 MIT - див. [LICENSE](LICENSE).
 
-## Реліз v1.0.0
+## Реліз v1.0.1
 
-Перший реліз.
+Швидший пошук: дерево проходиться без запису шляху.

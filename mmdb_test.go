@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"math/big"
+	"math/rand/v2"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -735,4 +736,147 @@ func TestReplaceByRename(t *testing.T) {
 	if got, err := fresh.Country(addr("1.2.3.4")); err != nil || got != "US" {
 		t.Fatalf("new reader = %q, %v", got, err)
 	}
+}
+
+// reference finds the record of a the slow way: it keeps the whole path
+// and checks every node against it.
+func reference(db *database, a netip.Addr) (uint32, error) {
+	a = a.Unmap()
+	var path nodePath
+	node := uint32(0)
+	ip := a.AsSlice()
+	if a.Is4() && db.meta.IPVersion == 6 {
+		node, path = db.ipv4, db.ipv4Path
+	}
+	return db.walk(node, ip, &path)
+}
+
+// TestWalkAgreement damages search trees at random and checks that the
+// quick walk and the path-keeping walk give the same answer for every
+// address: the same record, the same miss or the same refusal of a cycle.
+func TestWalkAgreement(t *testing.T) {
+	rng := rand.New(rand.NewPCG(7, 11))
+	networks := []netip.Prefix{
+		netip.MustParsePrefix("1.2.3.0/24"), netip.MustParsePrefix("81.2.69.160/27"),
+		netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("192.168.7.0/28"),
+	}
+	six := []netip.Prefix{netip.MustParsePrefix("2001:4860::/32"), netip.MustParsePrefix("2a02:6b8::/29")}
+	for _, size := range []int{24, 28, 32} {
+		for _, version := range []int{4, 6} {
+			c := db{recordSize: size, ipVersion: version, networks: networks}
+			if version == 6 {
+				c.networks = append(append([]netip.Prefix(nil), networks...), six...)
+			}
+			for range c.networks {
+				c.records = append(c.records, usa)
+			}
+			clean := c.build()
+			nodes := int(open(t, clean).db.meta.NodeCount)
+			refused, shared := 0, 0
+			for round := 0; round < 120; round++ {
+				data := bytes.Clone(clean)
+				// Point a few records at random nodes: some edges then lead
+				// backwards to a shared node, some close a cycle.
+				for i := 0; i < round%4; i++ {
+					node, target := rng.IntN(nodes), uint32(rng.IntN(nodes))
+					at := node * size / 4
+					switch size {
+					case 24:
+						at += 3 * rng.IntN(2)
+						data[at], data[at+1], data[at+2] = byte(target>>16), byte(target>>8), byte(target)
+					case 28:
+						data[at], data[at+1], data[at+2] = byte(target>>16), byte(target>>8), byte(target)
+						data[at+3] &= 0x0f
+					default:
+						at += 4 * rng.IntN(2)
+						data[at], data[at+1], data[at+2], data[at+3] = byte(target>>24), byte(target>>16), byte(target>>8), byte(target)
+					}
+				}
+				r, err := FromBytes(data)
+				if err != nil {
+					continue // the cycle is on the way to the IPv4 subtree
+				}
+				for i := 0; i < 200; i++ {
+					var a netip.Addr
+					switch p := c.networks[rng.IntN(len(c.networks))]; {
+					case i%3 == 0 && version == 6:
+						var b [16]byte
+						for j := range b {
+							b[j] = byte(rng.UintN(256))
+						}
+						a = netip.AddrFrom16(b)
+					case i%3 == 1:
+						a = netip.AddrFrom4([4]byte{byte(rng.UintN(256)), byte(rng.UintN(256)), byte(rng.UintN(256)), byte(rng.UintN(256))})
+					default:
+						a = p.Addr().Next()
+					}
+					if a.Is6() && !a.Is4In6() && version == 4 {
+						continue
+					}
+					want, wantErr := reference(r.db, a)
+					off, found, err := r.db.find(a)
+					n := r.db.meta.NodeCount
+					switch {
+					case wantErr != nil || want < n:
+						refused++
+						if !errors.Is(err, ErrInvalidDatabase) {
+							t.Fatalf("size %d, IPv%d, %s: find = %d, %v, %v, want a refusal", size, version, a, off, found, err)
+						}
+					case want == n:
+						if found || err != nil {
+							t.Fatalf("size %d, IPv%d, %s: find = %d, %v, %v, want a miss", size, version, a, off, found, err)
+						}
+					default:
+						shared++
+						if wantOff := int64(want) - int64(n) - 16; wantOff >= 0 && wantOff < int64(len(r.db.data)) &&
+							(!found || err != nil || int64(off) != wantOff) {
+							t.Fatalf("size %d, IPv%d, %s: find = %d, %v, %v, want offset %d", size, version, a, off, found, err, wantOff)
+						}
+					}
+				}
+			}
+			if refused == 0 || shared == 0 {
+				t.Fatalf("size %d, IPv%d: %d refusals and %d records, the test does not reach both walks", size, version, refused, shared)
+			}
+		}
+	}
+}
+
+func BenchmarkLookup(b *testing.B) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	c := db{recordSize: 28, ipVersion: 6}
+	seen := map[netip.Prefix]bool{}
+	var four, six []netip.Addr
+	records := []any{ukraine, london, usa}
+	for len(c.networks) < 20000 {
+		p := netip.PrefixFrom(netip.AddrFrom4([4]byte{byte(1 + rng.IntN(222)), byte(rng.IntN(256)), byte(rng.IntN(256)), 0}), 24)
+		if !seen[p] {
+			seen[p] = true
+			c.networks, c.records = append(c.networks, p), append(c.records, records[len(c.networks)%3])
+			four = append(four, p.Addr().Next())
+		}
+	}
+	for len(six) < 5000 {
+		p := netip.PrefixFrom(netip.AddrFrom16([16]byte{0x20, 0x01, byte(rng.IntN(256)), byte(rng.IntN(256)), byte(rng.IntN(256)), byte(rng.IntN(256))}), 48)
+		if !seen[p] {
+			seen[p] = true
+			c.networks, c.records = append(c.networks, p), append(c.records, records[len(c.networks)%3])
+			six = append(six, p.Addr().Next())
+		}
+	}
+	r := open(b, c.build())
+	run := func(name string, addrs []netip.Addr, lookup func(netip.Addr)) {
+		b.Run(name, func(b *testing.B) {
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				lookup(addrs[i%len(addrs)])
+				i++
+			}
+		})
+	}
+	run("CountryIPv4", four, func(a netip.Addr) { _, _ = r.Country(a) })
+	run("CountryIPv6", six, func(a netip.Addr) { _, _ = r.Country(a) })
+	run("Miss", []netip.Addr{addr("250.1.2.3")}, func(a netip.Addr) { _, _ = r.Country(a) })
+	run("Record", four, func(a netip.Addr) { _, _, _ = r.Lookup(a) })
 }
